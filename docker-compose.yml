@@ -1,0 +1,91 @@
+services:
+  # USŁUGA KAFKA W TRYBIE KRAFT (Kontroler i Broker)
+  kafka:
+    container_name: confluentinc-kafka
+    hostname: kafka
+    image: 'confluentinc/cp-kafka:latest' # Używamy wersji wspierającej Kraft
+    ports:
+      - "9092:9092"
+    expose:
+      - "29092"
+    environment:
+      # # https://www.instaclustr.com/education/apache-spark/running-apache-kafka-kraft-on-docker-tutorial-and-best-practices/
+      # KAFKA_KRAFT_MODE: "true"  # Enables KRaft mode.
+      # KAFKA_PROCESS_ROLES: controller,broker  # Kafka acts as both controller and broker.
+      # KAFKA_NODE_ID: 1  # Unique ID for the Kafka instance.
+      # KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"  # Controller quorum (itself).
+      # KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      # KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      # KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+
+      # KAFKA_LOG_DIRS: /var/lib/kafka/data  # Log storage location.
+      # # KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"  # Enables automatic topic creation.
+      # KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # Single replica for simplicity.
+      # KAFKA_LOG_RETENTION_HOURS: 168  # Log retention period (7 days).
+      # KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0  # No rebalance delay.
+      # CLUSTER_ID: "a5a3792d4d0d4bf2a71575"  # Unique Kafka cluster ID.
+      # KAFKA_HEAP_OPTS: "-Xmx2G -Xms2G"
+      # KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_BROKER_ID: 1
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    networks:
+      - anomaly_net
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  init-kafka:
+    container_name: confluentinc-kafka-init
+    image: confluentinc/cp-kafka:latest
+    depends_on:
+      - kafka
+    networks:
+      - anomaly_net
+    entrypoint: [ '/bin/sh', '-c']
+    command: |
+      "
+        # Wait till kafka is ready and reachable
+        kafka-topics --bootstrap-server kafka:29092 --list
+
+        kafka-topics --create --if-not-exists --topic user.behavior.clicks.v1 --bootstrap-server kafka:29092 --partitions 1 --replication-factor 1
+      " 
+
+  producer:
+    build: 
+      context: ./producer 
+      dockerfile: Dockerfile
+    depends_on:
+      - kafka    
+      - init-kafka
+    # environment:
+      # Niepotrzebne, ale użyjemy dla logiki wewnętrznej:
+      # - KAFKA_BROKER=kafka:9092
+    volumes:
+      - ./producer/app:/app
+    networks:
+      - anomaly_net
+    command: python /app/main.py
+
+# Dodanie wolumenu dla trwałości danych i ID klastra
+volumes:
+  kafka-data:
+    driver: local
+
+networks:
+  anomaly_net:
+    driver: bridge
