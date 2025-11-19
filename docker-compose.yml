@@ -9,26 +9,7 @@ services:
     expose:
       - "29092"
     environment:
-      # # https://www.instaclustr.com/education/apache-spark/running-apache-kafka-kraft-on-docker-tutorial-and-best-practices/
-      # KAFKA_KRAFT_MODE: "true"  # Enables KRaft mode.
-      # KAFKA_PROCESS_ROLES: controller,broker  # Kafka acts as both controller and broker.
-      # KAFKA_NODE_ID: 1  # Unique ID for the Kafka instance.
-      # KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"  # Controller quorum (itself).
-      # KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092
-      # KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      # KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
-      # KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      # KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
-
-      # KAFKA_LOG_DIRS: /var/lib/kafka/data  # Log storage location.
-      # # KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"  # Enables automatic topic creation.
-      # KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # Single replica for simplicity.
-      # KAFKA_LOG_RETENTION_HOURS: 168  # Log retention period (7 days).
-      # KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0  # No rebalance delay.
-      # CLUSTER_ID: "a5a3792d4d0d4bf2a71575"  # Unique Kafka cluster ID.
-      # KAFKA_HEAP_OPTS: "-Xmx2G -Xms2G"
-      # KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      # KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      # https://www.confluent.io/blog/kafka-listeners-explained/
       KAFKA_BROKER_ID: 1
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
@@ -44,6 +25,12 @@ services:
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server kafka:9092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     networks:
       - anomaly_net
     volumes:
@@ -53,7 +40,8 @@ services:
     container_name: confluentinc-kafka-init
     image: confluentinc/cp-kafka:latest
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy 
     networks:
       - anomaly_net
     entrypoint: [ '/bin/sh', '-c']
@@ -70,20 +58,133 @@ services:
       context: ./producer 
       dockerfile: Dockerfile
     depends_on:
-      - kafka    
-      - init-kafka
-    # environment:
-      # Niepotrzebne, ale użyjemy dla logiki wewnętrznej:
-      # - KAFKA_BROKER=kafka:9092
+      kafka:
+        condition: service_healthy
+      init-kafka:
+        condition: service_completed_successfully
     volumes:
       - ./producer/app:/app
     networks:
       - anomaly_net
     command: python /app/main.py
 
-# Dodanie wolumenu dla trwałości danych i ID klastra
+  postgres:
+    image: postgres:latest
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: clickstream_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks:
+      - anomaly_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d clickstream_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+  
+  db-init:
+    image: postgres:latest
+    container_name: postgres-init
+    networks:
+      - anomaly_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./db-init-scripts:/scripts:ro
+    environment:
+      PGPASSWORD: password
+    # Simply runs the default entrypoint, which executes scripts in /docker-entrypoint-initdb.d
+    # command: /bin/sh -c 'sleep 5 && echo "Database initialization scripts executed."'
+    entrypoint: [ '/bin/sh', '-c']
+    command: |
+      "
+        psql -h postgres -U user -d clickstream_db -f /scripts/01-create-anomalies-table.sql && 
+        echo 'Database table created by psql client.'
+      " 
+
+  spark-master:
+    image: 'apache/spark:latest'
+    container_name: spark-master
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_PORT: 7077
+      SPARK_UI_PORT: 8080
+      SPARK_RPC_AUTHENTICATION_ENABLED: "false"
+      SPARK_RPC_ENCRYPTION_ENABLED: "false"
+      SPARK_AUTHENTICATE: "false"
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8080:8080" # Spark UI for monitoring
+      - "7077:7077" # Spark Master internal port
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    entrypoint: [ '/bin/sh', '-c']
+    # command: "/opt/spark/sbin/start-master.sh; tail -f /dev/null"
+    command: "/opt/spark/sbin/start-master.sh"
+    networks:
+      - anomaly_net
+
+  spark-worker:
+    image: 'apache/spark:latest'
+    container_name: spark-worker
+    environment:
+      # Connect to the master using the service name
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      # Resource Allocation
+      SPARK_WORKER_CORES: 1
+      SPARK_WORKER_MEMORY: 1G
+      SPARK_NO_DAEMONIZE: "true"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    # entrypoint: [ '/bin/sh', '-c']
+    # command: "/opt/spark/sbin/start-master.sh; tail -f /dev/null"
+    entrypoint: /bin/bash
+    command: -c "/opt/spark/sbin/start-worker.sh spark://spark-master:7077"
+    networks:
+      - anomaly_net
+
+  spark-job:
+    build: 
+      context: ./spark_job
+      dockerfile: Dockerfile
+    container_name: spark-job
+    volumes:
+      - ./spark_job/app:/app  # Mount your Python code
+    environment:
+      # Pass the Master URL to the application logic
+      SPARK_MASTER_URL: spark://spark-master:7077
+      KAFKA_BROKER: kafka:29092
+      POSTGRES_HOST: postgres
+    depends_on:
+      spark-master:
+        condition: service_healthy # <-- Wait for Master's Health Check
+      init-kafka:
+        condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
+    networks:
+      - anomaly_net
+    entrypoint: /bin/bash
+    command: -c "python3 /app/main.py"
+
 volumes:
   kafka-data:
+    driver: local
+  postgres-data:
     driver: local
 
 networks:
